@@ -2,6 +2,7 @@ import pygame
 import socket
 import json
 import time
+import copy
 from collections import deque
 from input import InputState, InputManager, InputButton
 
@@ -25,6 +26,8 @@ KICK_COOLDOWN = 25
 SPECIAL_DAMAGE = 25
 SPECIAL_RANGE = 120
 SPECIAL_COOLDOWN = 60
+
+MAX_PREDICTION_FRAMES = 10
 
 
 class Character:
@@ -233,6 +236,22 @@ class GameState:
         self.special_triggered_p1 = False
         self.special_triggered_p2 = False
 
+    def save_snapshot(self):
+        return {
+            'frame': self.frame,
+            'p1': copy.deepcopy(self.player1),
+            'p2': copy.deepcopy(self.player2),
+            'game_over': self.game_over,
+            'winner': self.winner,
+        }
+
+    def restore_snapshot(self, snap):
+        self.frame = snap['frame']
+        self.player1 = copy.deepcopy(snap['p1'])
+        self.player2 = copy.deepcopy(snap['p2'])
+        self.game_over = snap['game_over']
+        self.winner = snap['winner']
+
     def step(self, input_p1, input_p2, special_p1=False, special_p2=False):
         self.frame += 1
 
@@ -344,9 +363,8 @@ class NetworkClient:
         self.sock.settimeout(0.01)
         self.player_id = 0
         self.connected = False
-        self.input_buffer = deque()
-        self.pending_inputs = {}
         self.confirmed_frame = -1
+        self._unacked_inputs = {}
 
     def connect(self):
         try:
@@ -376,6 +394,24 @@ class NetworkClient:
             msg['combo'] = combo_attempt
         data = json.dumps(msg).encode()
         self.sock.sendto(data, (self.host, self.port))
+        self._unacked_inputs[frame] = (input_int, combo_attempt)
+
+    def resend_unacked(self, confirmed_frame):
+        for frame in list(self._unacked_inputs.keys()):
+            if frame <= confirmed_frame:
+                del self._unacked_inputs[frame]
+            else:
+                input_int, combo = self._unacked_inputs[frame]
+                msg = {
+                    'type': 'input',
+                    'player_id': self.player_id,
+                    'frame': frame,
+                    'input': input_int
+                }
+                if combo:
+                    msg['combo'] = combo
+                data = json.dumps(msg).encode()
+                self.sock.sendto(data, (self.host, self.port))
 
     def receive(self):
         frames = []
@@ -412,11 +448,18 @@ class LockstepGame:
         self.network_connected = False
         self.local_player_id = 1
 
-        self.pending_frames = {}
-        self.simulated_frame = -1
+        self._confirmed_frame = -1
+        self._predicted_frame = -1
+        self._confirmed_snapshots = {}
+        self._confirmed_inputs = {}
+        self._local_input_cache = {}
+        self._pending_server_frames = {}
 
         self._input_p1_buffer = deque(maxlen=120)
         self._input_p2_buffer = deque(maxlen=120)
+
+        self._resend_timer = 0
+        self._resend_interval = 3
 
     def start(self):
         if self.use_network:
@@ -463,26 +506,147 @@ class LockstepGame:
             self.game_state.step(input_p1, input_p2)
 
     def _network_step(self):
-        current_frame = self.game_state.frame
+        self._collect_and_send_input()
+        self._receive_server_frames()
+        self._process_confirmed_frames()
+        self._predict_ahead()
+        self._handle_resend()
 
+    def _collect_and_send_input(self):
+        next_frame = self._predicted_frame + 1
         local_input = None
         if self.local_player_id == 1:
             local_input = self.local_input_mgr_p1.tick_frame()
-            self._input_p1_buffer.append(local_input)
         else:
             local_input = self.local_input_mgr_p2.tick_frame()
-            self._input_p2_buffer.append(local_input)
+
+        self._local_input_cache[next_frame] = local_input
 
         combo_attempt = self._detect_local_combo()
-        self.network.send_input(current_frame, local_input.to_int(), combo_attempt)
+        self.network.send_input(next_frame, local_input.to_int(), combo_attempt)
 
+    def _receive_server_frames(self):
         frames = self.network.receive()
         for f in frames:
-            self.pending_frames[f['frame']] = f
+            frame_num = f['frame']
+            self._pending_server_frames[frame_num] = f
 
-        while self.simulated_frame + 1 in self.pending_frames:
-            fdata = self.pending_frames.pop(self.simulated_frame + 1)
-            self._simulate_frame(fdata)
+    def _process_confirmed_frames(self):
+        while self._confirmed_frame + 1 in self._pending_server_frames:
+            target_frame = self._confirmed_frame + 1
+            fdata = self._pending_server_frames.pop(target_frame)
+
+            needs_rollback = self._check_prediction_mismatch(fdata)
+
+            if needs_rollback and self._confirmed_frame in self._confirmed_snapshots:
+                snap = self._confirmed_snapshots[self._confirmed_frame]
+                self.game_state.restore_snapshot(snap)
+                self._replay_from_confirmed(fdata)
+            else:
+                input_p1 = InputState.from_int(fdata['p1_input'], target_frame)
+                input_p2 = InputState.from_int(fdata['p2_input'], target_frame)
+                special_p1 = fdata.get('p1_special', False)
+                special_p2 = fdata.get('p2_special', False)
+
+                self._input_p1_buffer.append(input_p1)
+                self._input_p2_buffer.append(input_p2)
+
+                if not self.game_state.game_over:
+                    self.game_state.step(input_p1, input_p2, special_p1, special_p2)
+
+            self._confirmed_frame = target_frame
+            self._confirmed_snapshots[target_frame] = self.game_state.save_snapshot()
+
+            cutoff = target_frame - 60
+            for f in list(self._confirmed_snapshots.keys()):
+                if f < cutoff:
+                    del self._confirmed_snapshots[f]
+            for f in list(self._confirmed_inputs.keys()):
+                if f < cutoff:
+                    del self._confirmed_inputs[f]
+
+            self._confirmed_inputs[target_frame] = fdata
+
+    def _check_prediction_mismatch(self, fdata):
+        frame_num = fdata['frame']
+        if frame_num not in self._local_input_cache:
+            return False
+
+        if self.local_player_id == 1:
+            server_input = fdata['p1_input']
+        else:
+            server_input = fdata['p2_input']
+
+        cached = self._local_input_cache.get(frame_num)
+        if cached is None:
+            return False
+
+        return cached.to_int() != server_input
+
+    def _replay_from_confirmed(self, latest_fdata):
+        target_frame = self._confirmed_frame + 1
+        for f in range(target_frame, self._predicted_frame + 1):
+            if f in self._pending_server_frames:
+                fdata = self._pending_server_frames.pop(f)
+                input_p1 = InputState.from_int(fdata['p1_input'], f)
+                input_p2 = InputState.from_int(fdata['p2_input'], f)
+                special_p1 = fdata.get('p1_special', False)
+                special_p2 = fdata.get('p2_special', False)
+            elif f in self._confirmed_inputs:
+                prev = self._confirmed_inputs[f]
+                input_p1 = InputState.from_int(prev['p1_input'], f)
+                input_p2 = InputState.from_int(prev['p2_input'], f)
+                special_p1 = prev.get('p1_special', False)
+                special_p2 = prev.get('p2_special', False)
+            else:
+                if self.local_player_id == 1:
+                    p1_input_int = self._local_input_cache.get(f, InputState()).to_int()
+                    p2_input_int = 0
+                else:
+                    p1_input_int = 0
+                    p2_input_int = self._local_input_cache.get(f, InputState()).to_int()
+                input_p1 = InputState.from_int(p1_input_int, f)
+                input_p2 = InputState.from_int(p2_input_int, f)
+                special_p1 = False
+                special_p2 = False
+
+            self._input_p1_buffer.append(input_p1)
+            self._input_p2_buffer.append(input_p2)
+
+            if not self.game_state.game_over:
+                self.game_state.step(input_p1, input_p2, special_p1, special_p2)
+
+    def _predict_ahead(self):
+        if self._predicted_frame <= self._confirmed_frame:
+            self._predicted_frame = self._confirmed_frame
+
+        gap = self._predicted_frame - self._confirmed_frame
+        if gap >= MAX_PREDICTION_FRAMES:
+            return
+
+        if gap < MAX_PREDICTION_FRAMES:
+            for _ in range(MAX_PREDICTION_FRAMES - gap):
+                next_f = self._predicted_frame + 1
+                local_cached = self._local_input_cache.get(next_f)
+                if local_cached is None:
+                    break
+
+                if self.local_player_id == 1:
+                    input_p1 = local_cached
+                    input_p2 = InputState.from_int(0, next_f)
+                else:
+                    input_p1 = InputState.from_int(0, next_f)
+                    input_p2 = local_cached
+
+                if not self.game_state.game_over:
+                    self.game_state.step(input_p1, input_p2)
+                self._predicted_frame = next_f
+
+    def _handle_resend(self):
+        self._resend_timer += 1
+        if self._resend_timer >= self._resend_interval:
+            self._resend_timer = 0
+            self.network.resend_unacked(self._confirmed_frame)
 
     def _detect_local_combo(self):
         history = []
@@ -502,7 +666,6 @@ class LockstepGame:
                     sequence.append((state.frame, i))
             prev_buttons = state.buttons.copy()
 
-        hadouken_pattern = [InputButton.RIGHT, InputButton.DOWN, InputButton.DOWN + 1]
         if len(sequence) >= 4:
             last4 = [s[1] for s in sequence[-4:]]
             if (last4[0] == InputButton.RIGHT and
@@ -510,32 +673,24 @@ class LockstepGame:
                 last4[2] in [InputButton.RIGHT, InputButton.DOWN] and
                 last4[3] == InputButton.PUNCH):
                 window = sequence[-1][0] - sequence[-4][0]
-                if window <= 30:
+                if window <= 7:
                     return 'hadouken'
 
         return None
-
-    def _simulate_frame(self, fdata):
-        self.simulated_frame = fdata['frame']
-        input_p1 = InputState.from_int(fdata['p1_input'], fdata['frame'])
-        input_p2 = InputState.from_int(fdata['p2_input'], fdata['frame'])
-
-        self._input_p1_buffer.append(input_p1)
-        self._input_p2_buffer.append(input_p2)
-
-        special_p1 = fdata.get('p1_special', False)
-        special_p2 = fdata.get('p2_special', False)
-
-        if not self.game_state.game_over:
-            self.game_state.step(input_p1, input_p2, special_p1, special_p2)
 
     def _render(self):
         self.game_state.draw(self.screen)
 
         if self.use_network:
             font = pygame.font.Font(None, 24)
-            lag_text = font.render(f"SimFrame: {self.simulated_frame}", True, (200, 200, 200))
+            info = f"Confirmed: {self._confirmed_frame} | Predicted: {self._predicted_frame}"
+            lag_text = font.render(info, True, (200, 200, 200))
             self.screen.blit(lag_text, (20, SCREEN_HEIGHT - 30))
+
+            gap = self._predicted_frame - self._confirmed_frame
+            if gap > 3:
+                warn = font.render(f"Prediction gap: {gap}", True, (255, 100, 100))
+                self.screen.blit(warn, (20, SCREEN_HEIGHT - 55))
 
         pygame.display.flip()
 

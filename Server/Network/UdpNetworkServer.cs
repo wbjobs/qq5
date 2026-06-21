@@ -121,6 +121,7 @@ public class UdpNetworkServer
         {
             type = "frame",
             frame,
+            confirmed_frame = frame,
             p1_input = p1Input,
             p2_input = p2Input,
             p1_special = p1Special,

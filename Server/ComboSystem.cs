@@ -36,8 +36,10 @@ public class ComboDefinition
 {
     public string Name { get; set; } = string.Empty;
     public List<int> Sequence { get; set; } = new();
-    public int MaxFrameWindow { get; set; } = 30;
+    public int MaxFrameWindow { get; set; } = 7;
+    public int MaxStepGap { get; set; } = 4;
     public int Damage { get; set; } = 25;
+    public int RequiredAttackIndex { get; set; } = -1;
 }
 
 public class ComboSystem
@@ -69,8 +71,10 @@ public class ComboSystem
                 InputBits.Right,
                 InputBits.Punch
             },
-            MaxFrameWindow = 30,
-            Damage = 25
+            MaxFrameWindow = 7,
+            MaxStepGap = 3,
+            Damage = 25,
+            RequiredAttackIndex = 3
         });
 
         ComboDefinitions.Add(new ComboDefinition
@@ -83,8 +87,10 @@ public class ComboSystem
                 InputBits.Down | InputBits.Right,
                 InputBits.Punch
             },
-            MaxFrameWindow = 35,
-            Damage = 35
+            MaxFrameWindow = 7,
+            MaxStepGap = 3,
+            Damage = 35,
+            RequiredAttackIndex = 3
         });
 
         ComboDefinitions.Add(new ComboDefinition
@@ -97,8 +103,10 @@ public class ComboSystem
                 InputBits.Left,
                 InputBits.Kick
             },
-            MaxFrameWindow = 30,
-            Damage = 20
+            MaxFrameWindow = 7,
+            MaxStepGap = 3,
+            Damage = 20,
+            RequiredAttackIndex = 3
         });
     }
 
@@ -200,14 +208,52 @@ public class ComboSystem
                 }
             }
 
-            if (allMatch)
+            if (!allMatch)
+                continue;
+
+            int totalWindow = history[start + seqLen - 1].Frame - history[start].Frame;
+            if (totalWindow > combo.MaxFrameWindow)
+                continue;
+
+            bool stepGapsValid = true;
+            for (int i = 1; i < seqLen; i++)
             {
-                int window = history[start + seqLen - 1].Frame - history[start].Frame;
-                if (window <= combo.MaxFrameWindow)
+                int stepGap = history[start + i].Frame - history[start + i - 1].Frame;
+                if (stepGap > combo.MaxStepGap)
                 {
-                    return true;
+                    stepGapsValid = false;
+                    break;
                 }
             }
+
+            if (!stepGapsValid)
+                continue;
+
+            if (combo.RequiredAttackIndex >= 0 && combo.RequiredAttackIndex < seqLen)
+            {
+                var attackEvt = history[start + combo.RequiredAttackIndex];
+                int attackExpected = combo.Sequence[combo.RequiredAttackIndex];
+                bool hasAttack = (attackEvt.ButtonsPressed & InputBits.AttackMask) != 0;
+                bool attackMatches = (attackEvt.ButtonsPressed & attackExpected & InputBits.AttackMask) != 0;
+                if (!hasAttack || !attackMatches)
+                    continue;
+
+                int directionOnlyBefore = 0;
+                for (int i = 0; i < combo.RequiredAttackIndex; i++)
+                {
+                    var prevEvt = history[start + i];
+                    if ((prevEvt.ButtonsPressed & InputBits.DirectionMask) != 0 &&
+                        (prevEvt.ButtonsPressed & InputBits.AttackMask) == 0)
+                    {
+                        directionOnlyBefore++;
+                    }
+                }
+
+                if (directionOnlyBefore < combo.RequiredAttackIndex)
+                    continue;
+            }
+
+            return true;
         }
 
         return false;

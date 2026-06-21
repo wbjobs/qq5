@@ -9,10 +9,12 @@ public class GameLoop
     private readonly ComboSystem _comboSystem;
     private readonly int _tickRate = 60;
     private readonly int _inputDelayFrames = 2;
+    private readonly int _maxWaitFrames = 10;
 
     private int _currentFrame = 0;
     private bool _running = false;
     private Thread? _gameThread;
+    private int _waitCounter = 0;
 
     private readonly ConcurrentDictionary<int, int> _p1Inputs = new();
     private readonly ConcurrentDictionary<int, int> _p2Inputs = new();
@@ -94,7 +96,20 @@ public class GameLoop
 
         if (!p1HasInput || !p2HasInput)
         {
-            return;
+            _waitCounter++;
+            if (_waitCounter > _maxWaitFrames)
+            {
+                _waitCounter = 0;
+                Console.WriteLine($"  [GameLoop] Input timeout at frame {nextFrame}, using last known inputs");
+            }
+            else
+            {
+                return;
+            }
+        }
+        else
+        {
+            _waitCounter = 0;
         }
 
         int p1Input = _p1Inputs.ContainsKey(nextFrame) ? _p1Inputs[nextFrame] : _network.GetInput(1, nextFrame);
