@@ -3,10 +3,31 @@ using FighterServer.Network;
 
 namespace FighterServer;
 
+public class GameStateSnapshot
+{
+    public int P1Health { get; set; }
+    public int P2Health { get; set; }
+    public float P1X { get; set; }
+    public float P1Y { get; set; }
+    public float P2X { get; set; }
+    public float P2Y { get; set; }
+    public bool P1FacingRight { get; set; }
+    public bool P2FacingRight { get; set; }
+    public bool P1Punching { get; set; }
+    public bool P1Kicking { get; set; }
+    public bool P1Special { get; set; }
+    public bool P2Punching { get; set; }
+    public bool P2Kicking { get; set; }
+    public bool P2Special { get; set; }
+    public bool GameOver { get; set; }
+    public int Winner { get; set; }
+}
+
 public class GameLoop
 {
     private readonly UdpNetworkServer _network;
     private readonly ComboSystem _comboSystem;
+    private readonly ReplaySystem _replaySystem;
     private readonly int _tickRate = 60;
     private readonly int _inputDelayFrames = 2;
     private readonly int _maxWaitFrames = 10;
@@ -21,16 +42,20 @@ public class GameLoop
     private readonly ConcurrentDictionary<int, bool> _p1Specials = new();
     private readonly ConcurrentDictionary<int, bool> _p2Specials = new();
 
+    private readonly ConcurrentDictionary<int, GameStateSnapshot> _stateSnapshots = new();
+
     private readonly int _maxInputFrames = 120;
 
     public int CurrentFrame => _currentFrame;
     public ComboSystem ComboSystem => _comboSystem;
     public UdpNetworkServer Network => _network;
+    public ReplaySystem Replay => _replaySystem;
 
     public GameLoop(UdpNetworkServer network, ComboSystem comboSystem)
     {
         _network = network;
         _comboSystem = comboSystem;
+        _replaySystem = new ReplaySystem();
 
         _network.OnInputReceived += HandleInputReceived;
         _network.OnComboAttempt += HandleComboAttempt;
@@ -43,20 +68,42 @@ public class GameLoop
             return;
 
         _running = true;
+        _replaySystem.StartRecording();
         _gameThread = new Thread(GameLoopThread)
         {
             IsBackground = true
         };
         _gameThread.Start();
 
-        Console.WriteLine("Game loop started");
+        Console.WriteLine("Game loop started (recording enabled)");
     }
 
     public void Stop()
     {
         _running = false;
+        _replaySystem.StopRecording();
         _gameThread?.Join();
         Console.WriteLine("Game loop stopped");
+    }
+
+    public GameStateSnapshot? GetStateSnapshot(int frame)
+    {
+        _stateSnapshots.TryGetValue(frame, out var snap);
+        return snap;
+    }
+
+    public void UpdateStateSnapshot(int frame, GameStateSnapshot snapshot)
+    {
+        _stateSnapshots[frame] = snapshot;
+
+        if (_stateSnapshots.Count > _maxInputFrames)
+        {
+            int cutoff = frame - _maxInputFrames;
+            foreach (var key in _stateSnapshots.Keys.Where(k => k < cutoff).ToList())
+            {
+                _stateSnapshots.TryRemove(key, out _);
+            }
+        }
     }
 
     private void GameLoopThread()
@@ -137,11 +184,27 @@ public class GameLoop
 
         _network.SetFrameInputs(_currentFrame, p1Input, p2Input, p1Special, p2Special);
 
+        var snapshot = _stateSnapshots.TryGetValue(_currentFrame, out var existing)
+            ? existing
+            : new GameStateSnapshot();
+
+        _replaySystem.RecordFrame(
+            _currentFrame,
+            p1Input, p2Input,
+            p1Special, p2Special,
+            snapshot.P1Health, snapshot.P2Health,
+            snapshot.P1X, snapshot.P1Y,
+            snapshot.P2X, snapshot.P2Y,
+            snapshot.P1FacingRight, snapshot.P2FacingRight,
+            snapshot.P1Punching, snapshot.P1Kicking, snapshot.P1Special,
+            snapshot.P2Punching, snapshot.P2Kicking, snapshot.P2Special,
+            snapshot.GameOver, snapshot.Winner);
+
         CleanupOldInputs();
 
         if (_currentFrame % 60 == 0)
         {
-            Console.WriteLine($"Frame {_currentFrame} - P1: {p1Input}, P2: {p2Input}");
+            Console.WriteLine($"Frame {_currentFrame} - P1: {p1Input}, P2: {p2Input} | Replay: {_replaySystem.RecordedFrames} frames");
         }
     }
 

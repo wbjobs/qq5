@@ -5,6 +5,7 @@ import time
 import copy
 from collections import deque
 from input import InputState, InputManager, InputButton
+from behavior_tree import FightAI
 
 SCREEN_WIDTH = 960
 SCREEN_HEIGHT = 540
@@ -432,7 +433,7 @@ class NetworkClient:
 
 
 class LockstepGame:
-    def __init__(self, use_network=True):
+    def __init__(self, use_network=True, ai_opponent=False):
         pygame.init()
         self.screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
         pygame.display.set_caption("Fighter - Lockstep")
@@ -440,9 +441,12 @@ class LockstepGame:
         self.running = True
         self.game_state = GameState()
         self.use_network = use_network
+        self.ai_opponent = ai_opponent
 
         self.local_input_mgr_p1 = InputManager(player_id=1)
         self.local_input_mgr_p2 = InputManager(player_id=2)
+
+        self.ai = FightAI() if ai_opponent else None
 
         self.network = NetworkClient() if use_network else None
         self.network_connected = False
@@ -498,7 +502,13 @@ class LockstepGame:
 
     def _local_step(self):
         input_p1 = self.local_input_mgr_p1.tick_frame()
-        input_p2 = self.local_input_mgr_p2.tick_frame()
+
+        if self.ai_opponent and self.ai:
+            input_p2 = self.ai.update(self.game_state.player2, self.game_state.player1)
+            input_p2.frame = self.game_state.frame
+        else:
+            input_p2 = self.local_input_mgr_p2.tick_frame()
+
         self._input_p1_buffer.append(input_p1)
         self._input_p2_buffer.append(input_p2)
 
@@ -692,11 +702,32 @@ class LockstepGame:
                 warn = font.render(f"Prediction gap: {gap}", True, (255, 100, 100))
                 self.screen.blit(warn, (20, SCREEN_HEIGHT - 55))
 
+        if self.ai_opponent and self.ai:
+            font = pygame.font.Font(None, 24)
+            bb = self.ai.blackboard
+            dist_text = font.render(f"AI Dist: {bb.distance}", True, (180, 180, 255))
+            self.screen.blit(dist_text, (SCREEN_WIDTH - 180, SCREEN_HEIGHT - 55))
+            if bb.my_health < 30:
+                mode = "DEFEND"
+                color = (255, 100, 100)
+            elif bb.distance < 90:
+                mode = "ATTACK"
+                color = (255, 255, 0)
+            elif bb.distance >= 200:
+                mode = "APPROACH"
+                color = (100, 255, 100)
+            else:
+                mode = "MID"
+                color = (200, 200, 200)
+            mode_text = font.render(f"AI: {mode}", True, color)
+            self.screen.blit(mode_text, (SCREEN_WIDTH - 180, SCREEN_HEIGHT - 30))
+
         pygame.display.flip()
 
 
 if __name__ == '__main__':
     import sys
     use_net = '--local' not in sys.argv
-    game = LockstepGame(use_network=use_net)
+    ai_mode = '--ai' in sys.argv
+    game = LockstepGame(use_network=use_net, ai_opponent=ai_mode)
     game.start()

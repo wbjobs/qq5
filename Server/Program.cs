@@ -41,6 +41,14 @@ while (running)
         case "combos":
             PrintCombos(comboSystem);
             break;
+        case "replay":
+            PrintReplayStatus(gameLoop);
+            break;
+        case "savelreplay":
+            gameLoop.Replay.StopRecording();
+            Console.WriteLine("Replay saved. Use 'replay' to check status.");
+            gameLoop.Replay.StartRecording();
+            break;
         case "help":
             PrintHelp();
             break;
@@ -87,14 +95,31 @@ static void PrintCombos(ComboSystem comboSystem)
     Console.WriteLine();
 }
 
+static void PrintReplayStatus(GameLoop gameLoop)
+{
+    Console.WriteLine();
+    Console.WriteLine("--- Replay Status ---");
+    Console.WriteLine($"  Recording: {gameLoop.Replay.IsRecording}");
+    Console.WriteLine($"  Frames: {gameLoop.Replay.RecordedFrames}");
+    Console.WriteLine($"  Duration: {gameLoop.Replay.RecordedFrames / 60.0:F1}s");
+    if (gameLoop.Replay.CurrentFilePath != null)
+    {
+        Console.WriteLine($"  Last Save: {gameLoop.Replay.CurrentFilePath}");
+    }
+    Console.WriteLine("---------------------");
+    Console.WriteLine();
+}
+
 static void PrintHelp()
 {
     Console.WriteLine();
     Console.WriteLine("--- Commands ---");
-    Console.WriteLine("  status  - Show server and player status");
-    Console.WriteLine("  combos  - List available combo definitions");
-    Console.WriteLine("  quit    - Shutdown the server");
-    Console.WriteLine("  help    - Show this help");
+    Console.WriteLine("  status      - Show server and player status");
+    Console.WriteLine("  combos      - List available combo definitions");
+    Console.WriteLine("  replay      - Show replay recording status");
+    Console.WriteLine("  savereplay  - Save current replay and start new recording");
+    Console.WriteLine("  quit        - Shutdown the server");
+    Console.WriteLine("  help        - Show this help");
     Console.WriteLine("----------------");
     Console.WriteLine();
 }
